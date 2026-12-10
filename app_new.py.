@@ -1,1 +1,231 @@
+import os
+import io
+import logging
 
+
+import gradio as gr
+from PIL import Image
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from huggingface_hub import InferenceClient
+
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+MODEL_NAME = os.getenv(
+    "HF_MODEL",
+    "google/vit-base-patch16-224"
+)
+
+
+HF_TOKEN = os.getenv("HF_TOKEN")
+
+
+client = None
+
+
+
+
+def get_client():
+    global client
+
+
+    if not HF_TOKEN:
+        raise RuntimeError(
+            "Hugging Face token is missing. "
+            "Add HF_TOKEN in Render environment variables."
+        )
+
+
+    if client is None:
+        client = InferenceClient(
+            provider="hf-inference",
+            api_key=HF_TOKEN
+        )
+
+
+    return client
+
+
+
+
+def recognize_image(image):
+    if image is None:
+        return {"error": "Please upload an image."}
+
+
+    try:
+        image = image.convert("RGB")
+
+
+        image_buffer = io.BytesIO()
+        image.save(image_buffer, format="JPEG")
+        image_bytes = image_buffer.getvalue()
+
+
+        ai_client = get_client()
+
+
+        results = ai_client.image_classification(
+            image_bytes,
+            model=MODEL_NAME
+        )
+
+
+        predictions = [
+            {
+                "label": item.label,
+                "confidence": round(float(item.score), 4)
+            }
+            for item in results[:5]
+        ]
+
+
+        return {
+            "success": True,
+            "model": MODEL_NAME,
+            "predictions": predictions
+        }
+
+
+    except Exception:
+        logger.exception("Image recognition failed")
+        return {
+            "error": (
+                "Recognition failed. Check the Hugging Face "
+                "token, model availability and API access."
+            )
+        }
+
+
+
+
+def gradio_recognition(image):
+    result = recognize_image(image)
+
+
+    if "error" in result:
+        return result["error"]
+
+
+    return {
+        item["label"]: item["confidence"]
+        for item in result["predictions"]
+    }
+
+
+
+
+app = FastAPI(title="Compliment Recognition API")
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "online",
+        "model": MODEL_NAME,
+        "token_configured": bool(HF_TOKEN)
+    }
+
+
+
+
+@app.post("/predict")
+async def predict(file: UploadFile = File(...)):
+
+
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a valid image."
+        )
+
+
+    contents = await file.read()
+
+
+    if not contents:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded image is empty."
+        )
+
+
+    if len(contents) > 10 * 1024 * 1024:
+        raise HTTPException(
+            status_code=413,
+            detail="Image must be smaller than 10 MB."
+        )
+
+
+    try:
+        image = Image.open(io.BytesIO(contents)).convert("RGB")
+
+
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not process this image."
+        )
+
+
+    result = recognize_image(image)
+
+
+    if "error" in result:
+        raise HTTPException(
+            status_code=503,
+            detail=result["error"]
+        )
+
+
+    return result
+
+
+
+
+demo = gr.Interface(
+    fn=gradio_recognition,
+    inputs=gr.Image(
+        type="pil",
+        label="Upload an image"
+    ),
+    outputs=gr.Label(
+        num_top_classes=5,
+        label="Recognition results"
+    ),
+    title="Image Recognition",
+    description="Upload an image for AI image classification."
+)
+
+
+app = gr.mount_gradio_app(
+    app,
+    demo,
+    path="/"
+)
+
+
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 7860))
+    )
